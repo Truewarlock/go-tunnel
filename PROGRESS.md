@@ -6,7 +6,7 @@
 | 2. Multiplexer | done | `make verify` passed; `-race -count=20` passed, run as two parallel shards that together cover every test (`-run`/`-skip ^TestConcurrentStreams$`: 85 s and 47 s) |
 | 3. End-to-end HTTP | done | `make verify` passed; `-race -count=3 ./test/e2e` passed (25 s) |
 | 4. Security | done | `make verify` passed (18 s, all packages) |
-| 5. Reliability | not started | |
+| 5. Reliability | done | `make verify` passed; `-race -count=10` on the three packages passed, run as three parallel shards that together cover every test (22 s, 74 s, 72 s) |
 | 6. Delivery | not started | |
 
 ## Environment
