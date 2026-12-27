@@ -1,0 +1,7 @@
+/bin/
+/tunnel
+/tunneld
+*.exe
+*.test
+*.pem
+tokens.txt

@@ -1,0 +1,2 @@
+# gofmt requires LF, so keep LF in every checkout, including on Windows.
+* text=auto eol=lf
