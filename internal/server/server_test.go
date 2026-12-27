@@ -43,6 +43,7 @@ func (b *logBuffer) String() string {
 
 type testServer struct {
 	t               *testing.T
+	s               *Server
 	certs           testcert.Certs
 	alice, bob      string
 	public, control string
@@ -76,6 +77,7 @@ func startServer(t *testing.T, cfg Config) *testServer {
 		}
 		return ln
 	}
+	ts.s = s
 	public, control := listen(), listen()
 	ts.public, ts.control = public.Addr().String(), control.Addr().String()
 	var ctx context.Context
@@ -280,6 +282,38 @@ func TestSessionLimit(t *testing.T) {
 		_, _, err := ts.hello(ts.alice, "g")
 		return err == nil
 	})
+}
+
+func TestSetTokens(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, Config{})
+	ts.mustConnect(ts.alice, "held").Close()
+	eventually(t, "the hold", func() bool { return ts.status("held") == 503 })
+	alice, bob := ts.mustConnect(ts.alice, "a"), ts.mustConnect(ts.bob, "b")
+	carol, entry, err := NewToken("carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokens []Token
+	for _, tok := range *ts.s.tokens.Load() {
+		if tok.Name == "bob" {
+			tokens = append(tokens, tok)
+		}
+	}
+	ts.s.SetTokens(append(tokens, entry))
+
+	if _, err := io.Copy(io.Discard, alice); isTimeout(err) {
+		t.Error("the removed token's session is still open")
+	}
+	_, _, err = ts.hello(ts.alice, "a")
+	wantCode(t, "removed token", err, proto.CodeUnauthorized)
+	for _, name := range []string{"a", "held"} { // both are free again
+		ts.mustConnect(carol, name)
+	}
+	bob.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := bob.Read(make([]byte, 1)); !isTimeout(err) {
+		t.Errorf("the kept token's session ended: %v", err)
+	}
 }
 
 func TestSilentClient(t *testing.T) {

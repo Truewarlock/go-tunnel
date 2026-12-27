@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Truewarlock/go-tunnel/internal/mux"
@@ -23,8 +24,8 @@ import (
 // Config configures a Server. Zero durations and limits take their defaults.
 type Config struct {
 	Domain         string
-	Certificate    tls.Certificate
-	Tokens         []Token
+	Certificate    tls.Certificate // see also SetCertificate
+	Tokens         []Token         // see also SetTokens
 	TrustedProxies []netip.Prefix
 	Logger         *slog.Logger
 
@@ -41,6 +42,8 @@ type Server struct {
 	cfg      Config
 	registry *registry
 	log      *slog.Logger
+	cert     atomic.Pointer[tls.Certificate]
+	tokens   atomic.Pointer[[]Token]
 }
 
 // New validates cfg and returns a server.
@@ -68,7 +71,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Server{
+	s := &Server{
 		cfg: cfg,
 		log: cfg.Logger,
 		registry: &registry{
@@ -76,7 +79,28 @@ func New(cfg Config) (*Server, error) {
 			maxSessions: cfg.MaxSessions,
 			entries:     make(map[string]*entry),
 		},
-	}, nil
+	}
+	s.SetCertificate(cfg.Certificate)
+	s.SetTokens(cfg.Tokens)
+	return s, nil
+}
+
+// SetCertificate replaces the certificate for new control connections.
+func (s *Server) SetCertificate(c tls.Certificate) { s.cert.Store(&c) }
+
+// SetTokens replaces the accepted tokens and closes the sessions of tokens
+// that are no longer among them.
+func (s *Server) SetTokens(tokens []Token) {
+	// Store first: a client that claims after revoke checks its token again.
+	s.tokens.Store(&tokens)
+	valid := make(map[owner]bool)
+	for _, t := range tokens {
+		valid[t.Hash] = true
+	}
+	for _, t := range s.registry.revoke(valid) {
+		s.log.Info("token removed, closing its session", "subdomain", t.subdomain)
+		t.close()
+	}
 }
 
 // Serve runs until ctx is cancelled and shutdown has completed, or a listener
@@ -161,8 +185,8 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	defer stopAbort()
 	raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 	conn := tls.Server(raw, &tls.Config{
-		Certificates: []tls.Certificate{s.cfg.Certificate},
-		MinVersion:   tls.VersionTLS13,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.cert.Load(), nil },
+		MinVersion:     tls.VersionTLS13,
 	})
 
 	hello, err := proto.ReadHello(conn)
@@ -174,7 +198,7 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 		}
 		return
 	}
-	token, ok := authenticate(s.cfg.Tokens, hello.Token)
+	token, ok := authenticate(*s.tokens.Load(), hello.Token)
 	if !ok {
 		log.Warn("client rejected", "code", proto.CodeUnauthorized)
 		reject(conn, &proto.Error{Code: proto.CodeUnauthorized, Message: "invalid token"})
@@ -196,6 +220,11 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	defer t.transport.CloseIdleConnections()
 	defer s.registry.release(t)
 	defer t.close()
+	if _, ok := authenticate(*s.tokens.Load(), hello.Token); !ok { // removed since the check above
+		log.Warn("client rejected", "code", proto.CodeUnauthorized)
+		reject(conn, &proto.Error{Code: proto.CodeUnauthorized, Message: "invalid token"})
+		return
+	}
 	if old != nil {
 		log.Info("replacing the previous session", "subdomain", t.subdomain)
 		old.close()

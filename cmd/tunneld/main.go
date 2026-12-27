@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Truewarlock/go-tunnel/internal/server"
 )
@@ -104,8 +104,12 @@ func serve(args []string, stderr io.Writer) int {
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", 0, "how long shutdown waits for active requests (default 30s)")
 	fs.DurationVar(&cfg.Mux.PingInterval, "ping-interval", 0, "interval between keepalives (default 15s)")
 	fs.DurationVar(&cfg.Mux.IdleTimeout, "idle-timeout", 0, "drop a connection that is silent for this long (default 45s)")
+	reload := fs.Duration("reload-interval", 10*time.Second, "how often to check the certificate and tokens files for changes")
 	if code, ok := parse(fs, args, stderr); !ok {
 		return code
+	}
+	if *reload <= 0 {
+		return usageError(stderr, "--reload-interval must be positive")
 	}
 	for _, f := range [][2]string{{"domain", cfg.Domain}, {"cert", *cert}, {"key", *key}, {"tokens", *tokens}} {
 		if f[1] == "" {
@@ -117,23 +121,40 @@ func serve(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunneld:", err)
 		return exitRuntime
 	}
-	var err error
-	if cfg.Certificate, err = tls.LoadX509KeyPair(*cert, *key); err != nil {
-		return fail(err)
+	certFiles := &watched{name: "certificate", paths: []string{*cert, *key}}
+	certFiles.apply = func(b [][]byte) (err error) {
+		cfg.Certificate, err = parseCertificate(b)
+		return err
 	}
-	f, err := os.Open(*tokens)
-	if err != nil {
-		return fail(err)
+	tokenFile := &watched{name: "tokens", paths: []string{*tokens}}
+	tokenFile.apply = func(b [][]byte) (err error) {
+		cfg.Tokens, err = parseTokens(b)
+		return err
 	}
-	cfg.Tokens, err = server.ReadTokens(f)
-	f.Close()
-	if err != nil {
-		return fail(fmt.Errorf("%s: %w", *tokens, err))
+	for _, w := range []*watched{certFiles, tokenFile} {
+		if err := w.load(); err != nil {
+			return fail(err)
+		}
 	}
 	cfg.Logger = slog.New(slog.NewTextHandler(stderr, nil))
 	s, err := server.New(cfg)
 	if err != nil {
 		return usageError(stderr, "%v", err)
+	}
+	// From now on, changes go to the running server.
+	certFiles.apply = func(b [][]byte) error {
+		c, err := parseCertificate(b)
+		if err == nil {
+			s.SetCertificate(c)
+		}
+		return err
+	}
+	tokenFile.apply = func(b [][]byte) error {
+		t, err := parseTokens(b)
+		if err == nil {
+			s.SetTokens(t)
+		}
+		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -149,6 +170,7 @@ func serve(args []string, stderr io.Writer) int {
 		return fail(err)
 	}
 	cfg.Logger.Info("listening", "public", publicLn.Addr().String(), "control", controlLn.Addr().String())
+	go watch(ctx, *reload, cfg.Logger, certFiles, tokenFile)
 	if err := s.Serve(ctx, publicLn, controlLn); err != nil {
 		return fail(err)
 	}

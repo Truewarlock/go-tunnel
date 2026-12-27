@@ -1,8 +1,12 @@
 # Example unit. Adjust the domain and paths, then install it as
 # /etc/systemd/system/tunneld.service.
 #
-# /etc/tunneld/ holds cert.pem, key.pem and tokens.txt, readable only by root.
-# LoadCredential passes them to the unprivileged service.
+# Create the user and give it read access to the files that tunneld watches:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin tunneld
+#   chown -R root:tunneld /etc/tunneld
+#   chmod 750 /etc/tunneld && chmod 640 /etc/tunneld/*
+# Renewed certificates need the same ownership and mode. LoadCredential is not
+# used, because it copies the files at startup and would hide later changes.
 
 [Unit]
 Description=go-tunnel server
@@ -14,20 +18,18 @@ ExecStart=/usr/local/bin/tunneld serve \
     --domain tunnel.example.com \
     --public 127.0.0.1:8080 \
     --control :7443 \
-    --cert %d/cert.pem \
-    --key %d/key.pem \
-    --tokens %d/tokens.txt \
+    --cert /etc/tunneld/cert.pem \
+    --key /etc/tunneld/key.pem \
+    --tokens /etc/tunneld/tokens.txt \
     --trusted-proxy 127.0.0.1/32
-LoadCredential=cert.pem:/etc/tunneld/cert.pem
-LoadCredential=key.pem:/etc/tunneld/key.pem
-LoadCredential=tokens.txt:/etc/tunneld/tokens.txt
 Restart=on-failure
 RestartSec=2
 # Longer than the 30 seconds that tunneld waits for active requests.
 TimeoutStopSec=40
 LimitNOFILE=65536
 
-DynamicUser=yes
+User=tunneld
+Group=tunneld
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

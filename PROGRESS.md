@@ -40,6 +40,15 @@ installed Go (1.21+) downloads the right one. The race detector needs a C compil
 - `E2E_BIN_DIR` makes the e2e tests use prebuilt binaries. With it, a cross-compiled run of all test
   packages also passed on Linux 6.18 (WSL 2), without the race detector.
 
+## Added after the plan
+
+- `tunneld` reloads its certificate and tokens when the files change. It polls (`--reload-interval`,
+  default 10 s) instead of using SIGHUP, which Windows lacks. Removing a token closes its sessions and
+  frees its subdomains. Invalid files, including a tokens file without tokens, are ignored and logged.
+- `deploy/tunneld.service` therefore uses a static user instead of `DynamicUser` with
+  `LoadCredential`, which gives the service a copy of the files made at startup.
+- GitHub Actions runs `make verify` and the client cross-builds on Linux.
+
 ## Deviations
 
 - The `-count` gates of phases 2 and 5 ran as parallel shards instead of one command, to save time.
@@ -51,7 +60,6 @@ installed Go (1.21+) downloads the right one. The race detector needs a C compil
 - Throughput over Windows loopback TCP is low: about 120 MB/s for the bare mux, against 1,300 MB/s for
   the same code on Linux and 2,100 MB/s over `net.Pipe` on Windows. Window size, deadlines, write
   size, read size and socket buffers were each ruled out by experiment. The exact cause is unknown.
-- The server reads its certificate and tokens only at startup.
 - A stream is limited to 256 KiB per round trip (fixed by the protocol).
 - When the local app answers an upload early and closes the connection, the visitor may get 502
   instead of that answer, because a copy error resets the whole stream, as the plan requires.

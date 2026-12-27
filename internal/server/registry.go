@@ -97,6 +97,24 @@ func (r *registry) lookup(subdomain string) (t *tunnel, held bool) {
 	return e.tunnel, e.tunnel == nil
 }
 
+// revoke returns the active tunnels whose owner is not valid and frees the
+// subdomains held for such owners.
+func (r *registry) revoke(valid map[owner]bool) []*tunnel {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var ts []*tunnel
+	for name, e := range r.entries {
+		if valid[e.owner] {
+			continue
+		}
+		delete(r.entries, name)
+		if e.tunnel != nil {
+			ts = append(ts, e.tunnel)
+		}
+	}
+	return ts
+}
+
 // close refuses further claims and returns the active tunnels.
 func (r *registry) close() []*tunnel {
 	r.mu.Lock()

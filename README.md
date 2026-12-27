@@ -90,8 +90,8 @@ is not in the standard Caddy build: [download](https://caddyserver.com/download)
 the plugin for your DNS provider.
 
 The control listener needs its own certificate for `tunnel.example.com`, from any ACME client.
-`tunneld` reads the certificate and the tokens file only at startup, so restart it after a renewal or
-a change; clients reconnect by themselves. Keep the public listener on loopback, open the control
+`tunneld` picks up a renewed certificate and changes to the tokens file by itself, usually within 20
+seconds. Keep the public listener on loopback, open the control
 port (7443) in the firewall, and pass `--trusted-proxy` so that the app sees the real visitor address.
 
 ## Usage
@@ -101,7 +101,7 @@ tunneld token --name NAME
 tunneld serve --domain DOMAIN --cert FILE --key FILE --tokens FILE
               [--public :8080] [--control :7443] [--trusted-proxy CIDR,...]
               [--handshake-timeout 10s] [--hold 1m] [--shutdown-timeout 30s]
-              [--ping-interval 15s] [--idle-timeout 45s]
+              [--ping-interval 15s] [--idle-timeout 45s] [--reload-interval 10s]
 
 TUNNEL_TOKEN=... tunnel http --server HOST:PORT [--subdomain NAME] [--host-header HOST]
               [--ca-file FILE] [--ping-interval 15s] [--idle-timeout 45s] LOCAL_PORT
@@ -118,6 +118,17 @@ Exit codes: 0 clean stop, 1 runtime error, 2 usage error, 3 token rejected.
 | 404 | The host is outside the domain, or no such tunnel exists |
 | 502 | The client is connected but the local app did not answer |
 | 503 with `Retry-After: 5` | The client disconnected less than 60 seconds ago |
+
+### Changing tokens and certificates
+
+`tunneld` checks the certificate, key and tokens files every `--reload-interval` and applies a change
+once two checks in a row see the same contents. No restart is needed:
+
+- **New token:** it works after the reload.
+- **Removed token:** its open tunnels are closed and its subdomains are freed.
+- **New certificate:** it is used for new connections; open tunnels carry on.
+- **Unreadable or invalid file:** the previous version stays in effect and the log says why. This
+  includes a tokens file without any tokens, so to lock everyone out, stop the server.
 
 ## How it works
 
@@ -222,7 +233,7 @@ ERROR. After that:
 | 503 | The client is disconnected. Check that it is running; it reconnects by itself. |
 | The app rejects the request with an "invalid host" error | Pass `--host-header localhost:3000`, with the app's port. |
 | The client logs a certificate error | The control certificate does not cover the name in `--server`, or it comes from a private CA that needs `--ca-file`. |
-| The client exits with code 3 | `TUNNEL_TOKEN` is wrong, or `tunneld` was not restarted after the tokens file changed. |
+| The client exits with code 3 | `TUNNEL_TOKEN` is wrong or was removed from the tokens file. A newly added token takes a few seconds to work; look for `reload failed` in the server log. |
 | The client logs `subdomain_taken` | Another token is using or holding that subdomain. The client keeps trying. |
 
 ## Benchmark
