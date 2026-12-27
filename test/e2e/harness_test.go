@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,10 @@ var binDir string
 func TestMain(m *testing.M) { os.Exit(testMain(m)) }
 
 func testMain(m *testing.M) int {
+	// Prebuilt binaries allow running a cross-compiled test on another machine.
+	if binDir = os.Getenv("E2E_BIN_DIR"); binDir != "" {
+		return m.Run()
+	}
 	dir, err := os.MkdirTemp("", "go-tunnel-e2e")
 	if err != nil {
 		panic(err)
@@ -74,13 +79,13 @@ func (o *output) String() string {
 
 // process is a running binary; stdout and stderr share one output.
 type process struct {
-	t    *testing.T
+	t    testing.TB
 	cmd  *exec.Cmd
 	out  output
 	done chan struct{} // closed once the process has been waited for
 }
 
-func start(t *testing.T, env []string, name string, args ...string) *process {
+func start(t testing.TB, env []string, name string, args ...string) *process {
 	t.Helper()
 	p := &process{t: t, cmd: exec.Command(binary(name), args...), done: make(chan struct{})}
 	p.cmd.Env = append(os.Environ(), env...)
@@ -135,7 +140,7 @@ func (p *process) waitFor(pattern string, nth int) []string {
 	return match
 }
 
-func eventually(t *testing.T, what string, cond func() bool) {
+func eventually(t testing.TB, what string, cond func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(20 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -146,7 +151,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 
 // env is a tunnel server with two tokens, alice and bob.
 type env struct {
-	t               *testing.T
+	t               testing.TB
 	dir             string
 	alice, bob      string
 	public, control string
@@ -154,7 +159,7 @@ type env struct {
 	http            *http.Client
 }
 
-func newEnv(t *testing.T, serverFlags ...string) *env {
+func newEnv(t testing.TB, serverFlags ...string) *env {
 	t.Helper()
 	e := &env{t: t, dir: t.TempDir()}
 	certs := testcert.New(t)
@@ -237,17 +242,19 @@ func (e *env) get(host string) (int, http.Header, string) {
 }
 
 // app starts a local HTTP application and returns its port.
-func app(t *testing.T, h http.HandlerFunc) int {
+func app(t testing.TB, h http.HandlerFunc) int {
 	t.Helper()
 	s := httptest.NewServer(h)
 	t.Cleanup(func() { s.CloseClientConnections(); s.Close() })
 	return s.Listener.Addr().(*net.TCPAddr).Port
 }
 
+func localAddr(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
+
 func hello(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "hello") }
 
 // unusedPort returns a port that nothing listens on.
-func unusedPort(t *testing.T) int {
+func unusedPort(t testing.TB) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

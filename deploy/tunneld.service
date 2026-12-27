@@ -1,0 +1,41 @@
+# Example unit. Adjust the domain and paths, then install it as
+# /etc/systemd/system/tunneld.service.
+#
+# /etc/tunneld/ holds cert.pem, key.pem and tokens.txt, readable only by root.
+# LoadCredential passes them to the unprivileged service.
+
+[Unit]
+Description=go-tunnel server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/tunneld serve \
+    --domain tunnel.example.com \
+    --public 127.0.0.1:8080 \
+    --control :7443 \
+    --cert %d/cert.pem \
+    --key %d/key.pem \
+    --tokens %d/tokens.txt \
+    --trusted-proxy 127.0.0.1/32
+LoadCredential=cert.pem:/etc/tunneld/cert.pem
+LoadCredential=key.pem:/etc/tunneld/key.pem
+LoadCredential=tokens.txt:/etc/tunneld/tokens.txt
+Restart=on-failure
+RestartSec=2
+# Longer than the 30 seconds that tunneld waits for active requests.
+TimeoutStopSec=40
+LimitNOFILE=65536
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

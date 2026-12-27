@@ -1,0 +1,16 @@
+# Example for public HTTPS in front of tunneld.
+#
+# A wildcard certificate needs a DNS challenge, so Caddy must include the
+# plugin for your DNS provider. This example uses github.com/caddy-dns/cloudflare
+# and reads the API token from the environment.
+
+*.tunnel.example.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	# Caddy keeps the Host header, sets X-Forwarded-* and supports WebSockets.
+	reverse_proxy 127.0.0.1:8080 {
+		# Pass streamed responses on at once.
+		flush_interval -1
+	}
+}

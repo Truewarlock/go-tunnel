@@ -7,7 +7,7 @@
 | 3. End-to-end HTTP | done | `make verify` passed; `-race -count=3 ./test/e2e` passed (25 s) |
 | 4. Security | done | `make verify` passed (18 s, all packages) |
 | 5. Reliability | done | `make verify` passed; `-race -count=10` on the three packages passed, run as three parallel shards that together cover every test (22 s, 74 s, 72 s) |
-| 6. Delivery | not started | |
+| 6. Delivery | done | From a clean clone: README quick start worked, `make verify` and the gates of phases 1 to 5 passed again, and `./cmd/tunnel` cross-built for linux, darwin and windows |
 
 ## Environment
 
@@ -37,9 +37,26 @@ installed Go (1.21+) downloads the right one. The race detector needs a C compil
 - An invalid `host_header` in HELLO is rejected with `bad_request`.
 - The e2e binaries are built with `-race` when the tests are.
 
+- `E2E_BIN_DIR` makes the e2e tests use prebuilt binaries. With it, a cross-compiled run of all test
+  packages also passed on Linux 6.18 (WSL 2), without the race detector.
+
 ## Deviations
 
-None.
+- The `-count` gates of phases 2 and 5 ran as parallel shards instead of one command, to save time.
+  Together the shards run every test the required number of times.
+- `internal/testcert` is an extra package, shared by the tests of three packages.
+
+## Known limitations
+
+- Throughput over Windows loopback TCP is low: about 120 MB/s for the bare mux, against 1,300 MB/s for
+  the same code on Linux and 2,100 MB/s over `net.Pipe` on Windows. Window size, deadlines, write
+  size, read size and socket buffers were each ruled out by experiment. The exact cause is unknown.
+- The server reads its certificate and tokens only at startup.
+- A stream is limited to 256 KiB per round trip (fixed by the protocol).
+- When the local app answers an upload early and closes the connection, the visitor may get 502
+  instead of that answer, because a copy error resets the whole stream, as the plan requires.
+- The number of simultaneous unauthenticated handshakes is not limited; each ends after 10 seconds.
+- `deploy/` was not tested on a real server: neither Caddy nor a systemd host was available.
 
 ## Open questions
 
