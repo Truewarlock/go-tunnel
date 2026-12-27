@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Frame codec | done | `make verify` passed; 60 s fuzz passed (16.0 M executions, no failures) |
 | 2. Multiplexer | done | `make verify` passed; `-race -count=20` passed, run as two parallel shards that together cover every test (`-run`/`-skip ^TestConcurrentStreams$`: 85 s and 47 s) |
-| 3. End-to-end HTTP | in progress | |
+| 3. End-to-end HTTP | done | `make verify` passed; `-race -count=3 ./test/e2e` passed (25 s) |
 | 4. Security | not started | |
 | 5. Reliability | not started | |
 | 6. Delivery | not started | |
@@ -26,6 +26,16 @@ installed Go (1.21+) downloads the right one. The race detector needs a C compil
   that has to send RESET also drops data not yet sent, as TCP does.
 - Mux: streams record pending frames and the writer visits them round-robin, instead of sharing a
   frame channel. Unsent data is limited to 64 KiB per stream.
+- The announced URL always uses `https://`, because a reverse proxy terminates public HTTPS.
+- Subdomain holds count against ownership ("taken" for other tokens) but not against the session limit.
+- Extra duration flags, needed by the tests and useful for tuning. `tunneld serve`:
+  `--handshake-timeout`, `--hold`, `--shutdown-timeout`, `--ping-interval`, `--idle-timeout`.
+  `tunnel http`: `--ping-interval`, `--idle-timeout`.
+- The client retries every failure except `unauthorized` and `subdomain_invalid`, including a failed
+  first connection. `unauthorized` exits with 3, `subdomain_invalid` with 1.
+- The public listener has a 2-minute keep-alive idle timeout.
+- An invalid `host_header` in HELLO is rejected with `bad_request`.
+- The e2e binaries are built with `-race` when the tests are.
 
 ## Deviations
 
