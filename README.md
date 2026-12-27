@@ -1,14 +1,44 @@
 # go-tunnel
 
-A self-hosted HTTP tunnel. A client behind NAT dials your public server over TLS, and the server
-routes public HTTP requests by subdomain through that connection to a port on the client's machine.
+Let people on the internet reach a web app that runs on your own computer, without opening ports on
+your router. go-tunnel is a self-hosted alternative to services like ngrok, written in Go with only
+the standard library.
 
-It supports HTTP/1.1, streaming responses, server-sent events and WebSockets. It uses only the Go
-standard library.
+```mermaid
+flowchart LR
+    V["Visitor"] -->|"https://demo.tunnel.example.com"| S
+    subgraph public["Your public server"]
+        S["Caddy + tunneld"]
+    end
+    subgraph private["Your computer, behind a router"]
+        C["tunnel"] --> A["Your app<br/>localhost:3000"]
+    end
+    C ==>|"dials out over TLS 1.3 and stays connected"| S
+```
+
+`tunneld` runs on a server with a public address. `tunnel` runs on your computer and connects *out* to
+it, which routers normally allow. Requests for your subdomain travel back through that open connection
+to your app.
 
 > **Anyone who has a tunnel's URL can reach the app behind it.** The token controls who may *open*
 > a tunnel, not who may *visit* one. Subdomains are not secrets, not even random ones. If the app
 > should not be public, give it its own authentication.
+
+## What it is for
+
+- Show work in progress to someone without deploying it.
+- Receive webhooks on your development machine.
+- Open your local site on a phone.
+- Reach a web app on a home server.
+
+It carries HTTP/1.1, including streaming responses, server-sent events and WebSockets. It does not
+carry other protocols, such as SSH or game traffic. To use it over the internet you need your own
+server and domain; the quick start below needs neither.
+
+**Contents:** [Quick start](#quick-start) · [Deployment](#deployment) · [Usage](#usage) ·
+[How it works](#how-it-works) · [Protocol](#protocol) · [Limits](#limits) ·
+[Security notes](#security-notes) · [Troubleshooting](#troubleshooting) · [Benchmark](#benchmark) ·
+[Development](#development)
 
 ## Quick start
 
@@ -89,11 +119,54 @@ Exit codes: 0 clean stop, 1 runtime error, 2 usage error, 3 token rejected.
 | 502 | The client is connected but the local app did not answer |
 | 503 with `Retry-After: 5` | The client disconnected less than 60 seconds ago |
 
-## Architecture
+## How it works
 
+One request, from connecting to the response:
+
+```mermaid
+sequenceDiagram
+    participant V as Visitor
+    participant P as Caddy
+    participant S as tunneld
+    participant C as tunnel
+    participant A as Local app
+    C->>S: Connect over TLS 1.3
+    C->>S: HELLO (token, subdomain)
+    S->>C: WELCOME (public URL)
+    Note over S,C: The connection stays open
+    V->>P: HTTPS request for demo.tunnel.example.com
+    P->>S: Plain HTTP on loopback
+    S->>C: OPEN a stream, then DATA with the request
+    C->>A: Connect to localhost:3000 and forward it
+    A->>C: Response
+    C->>S: DATA with the response, as it arrives
+    S->>P: Response
+    P->>V: Response
 ```
-visitor ──HTTPS──> Caddy ──HTTP──> tunneld <══TLS 1.3, dialled by the client══ tunnel ──> localhost:3000
+
+Many requests share the one connection. Each connection to the app is a separate stream with its own
+flow control, so a slow download does not hold up the others.
+
+What happens to a subdomain when the client's connection drops:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Connected: client claims the subdomain
+    Connected --> Held: connection lost
+    Held --> Connected: same token reconnects
+    Held --> Free: 60 seconds pass
+    Free --> [*]
+    note right of Held
+        Visitors get 503. Other tokens
+        cannot take the subdomain.
+    end note
 ```
+
+The client reconnects by itself, after a random delay that grows to at most 30 seconds, and asks for
+the same subdomain. A link that dies silently is noticed after 45 seconds without data. On SIGINT or
+SIGTERM, the server stops accepting connections and gives active requests up to 30 seconds to finish.
+
+### Code layout
 
 | Package | Role |
 |---|---|
@@ -102,7 +175,7 @@ visitor ──HTTPS──> Caddy ──HTTP──> tunneld <══TLS 1.3, diall
 | `internal/server` | Authentication, subdomain registry, reverse proxy |
 | `internal/client` | Connecting, reconnecting, forwarding to the local port |
 
-Each public connection to the app becomes a stream. `tunneld` gives every client an
+`tunneld` gives every client an
 `http.Transport` whose dial function opens a stream instead of a TCP connection.
 
 ## Protocol
@@ -125,8 +198,8 @@ ERROR. After that:
 - A subdomain is held for its token for 60 seconds after a disconnect.
 - Subdomains are one label of up to 63 characters. `www`, `api`, `admin` and `mail` are reserved.
 - All state is in memory on one server.
-- A stream carries at most 256 KiB per round trip, which caps a single transfer on slow, distant
-  links: about 2.5 MB/s at 100 ms.
+- A stream carries at most 256 KiB per round trip, so a single transfer slows down as the distance
+  between client and server grows.
 
 ## Security notes
 
@@ -139,6 +212,18 @@ ERROR. After that:
 - `X-Forwarded-*` headers from visitors are replaced unless the peer is in `--trusted-proxy`.
 - Tokens, bodies, `Authorization` and `Cookie` are never logged.
 - The server operator can read all tunnelled traffic, because TLS ends at the server.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| 404 | The `Host` does not match a connected tunnel under `--domain`. Check the subdomain and DNS. |
+| 502 | Nothing is listening on the local port, or the app closed the connection without answering. The client logs `local application is unreachable` in the first case. |
+| 503 | The client is disconnected. Check that it is running; it reconnects by itself. |
+| The app rejects the request with an "invalid host" error | Pass `--host-header localhost:3000`, with the app's port. |
+| The client logs a certificate error | The control certificate does not cover the name in `--server`, or it comes from a private CA that needs `--ca-file`. |
+| The client exits with code 3 | `TUNNEL_TOKEN` is wrong, or `tunneld` was not restarted after the tokens file changed. |
+| The client logs `subdomain_taken` | Another token is using or holding that subdomain. The client keeps trying. |
 
 ## Benchmark
 
