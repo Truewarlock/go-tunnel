@@ -92,16 +92,19 @@ the plugin for your DNS provider.
 The control listener needs its own certificate for `tunnel.example.com`, from any ACME client.
 `tunneld` picks up a renewed certificate and changes to the tokens file by itself, usually within 20
 seconds. Keep the public listener on loopback, open the control
-port (7443) in the firewall, and pass `--trusted-proxy` so that the app sees the real visitor address.
+port (7443) in the firewall, and pass `--trusted-proxy` so that the app sees the real visitor address. Without it,
+`tunneld` counts all visitors as one address, the proxy's, and its per-visitor limit applies to everyone
+together.
 
 ## Usage
 
 ```
 tunneld token --name NAME
 tunneld serve --domain DOMAIN --cert FILE --key FILE --tokens FILE
-              [--public :8080] [--control :7443] [--trusted-proxy CIDR,...]
+              [--public 127.0.0.1:8080] [--control :7443] [--trusted-proxy CIDR,...]
               [--handshake-timeout 10s] [--hold 1m] [--shutdown-timeout 30s]
               [--ping-interval 15s] [--idle-timeout 45s] [--reload-interval 10s]
+              [--body-idle-timeout 1m] [--max-visitor-requests 128]
 
 TUNNEL_TOKEN=... tunnel http --server HOST:PORT [--subdomain NAME] [--host-header HOST]
               [--ca-file FILE] [--ping-interval 15s] [--idle-timeout 45s] LOCAL_PORT
@@ -116,8 +119,9 @@ Exit codes: 0 clean stop, 1 runtime error, 2 usage error, 3 token rejected.
 | Public response | Meaning |
 |---|---|
 | 404 | The host is outside the domain, or no such tunnel exists |
-| 502 | The client is connected but the local app did not answer |
-| 503 with `Retry-After: 5` | The client disconnected less than 60 seconds ago |
+| 429 | Too many simultaneous requests from one visitor address |
+| 502 | The client is connected but the local app did not answer, or an upload stalled |
+| 503 with `Retry-After: 5` | The client disconnected less than 60 seconds ago, or the tunnel is at its request limit |
 
 ### Changing tokens and certificates
 
@@ -206,7 +210,11 @@ ERROR. After that:
 
 - HTTP/1.1 only: no raw TCP or UDP, and no HTTP/2 between the proxy and the app.
 - 5 sessions per token, and 1,024 concurrent streams per session.
-- A subdomain is held for its token for 60 seconds after a disconnect.
+- 900 simultaneous requests per tunnel, and 128 per visitor address and tunnel. Open WebSockets count.
+- An upload that sends nothing for a minute is dropped.
+- 2,048 simultaneous client handshakes, and 32 per address.
+- A subdomain is held for its token for 60 seconds after a disconnect. A token can hold 5; beyond that,
+  the oldest is freed.
 - Subdomains are one label of up to 63 characters. `www`, `api`, `admin` and `mail` are reserved.
 - All state is in memory on one server.
 - A stream carries at most 256 KiB per round trip, so a single transfer slows down as the distance
@@ -222,6 +230,7 @@ ERROR. After that:
 - The client connects only to the given port on loopback. The server cannot choose another target.
 - `X-Forwarded-*` headers from visitors are replaced unless the peer is in `--trusted-proxy`.
 - Tokens, bodies, `Authorization` and `Cookie` are never logged.
+- Request limits stop a single visitor from exhausting a tunnel, but not an attack from many addresses.
 - The server operator can read all tunnelled traffic, because TLS ends at the server.
 
 ## Troubleshooting

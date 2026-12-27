@@ -6,3 +6,6 @@
 *.pem
 tokens.txt
 token.out
+
+# Local notes, not published
+HOW-IT-WORKS.md

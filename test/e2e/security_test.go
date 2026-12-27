@@ -1,10 +1,13 @@
 package e2e
 
 import (
+	"bufio"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRejectedClients(t *testing.T) {
@@ -62,6 +65,46 @@ func TestSpoofedForwardedFor(t *testing.T) {
 		if string(body) != tt.want {
 			t.Errorf("%s: the app saw %q, want %q", name, body, tt.want)
 		}
+	}
+}
+
+// A malformed response makes net/http quote parts of it in its errors.
+func TestLogsHoldNoResponseData(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for name, response := range map[string]string{
+		"header":      "HTTP/1.1 200 OK\r\nSet-Cookie session=RESPONSE-SECRET\r\n\r\n",
+		"status":      "RESPONSE-SECRET\r\n\r\n",
+		"trailer":     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX RESPONSE-SECRET\r\n\r\n",
+		"unsolicited": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 RESPONSE-SECRET",
+	} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+					io.WriteString(conn, response)
+				}
+				conn.Close()
+			}
+		}()
+		e.tunnel(name, ln.Addr().(*net.TCPAddr).Port)
+		if resp, err := e.http.Do(e.request("GET", name+"."+domain, "/", nil)); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}
+	e.server.waitFor("request failed.*reason=", 1)
+	time.Sleep(200 * time.Millisecond) // let late messages arrive
+	if strings.Contains(e.server.out.String(), "RESPONSE-SECRET") {
+		t.Error("the server log contains response data")
 	}
 }
 

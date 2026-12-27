@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -314,6 +315,202 @@ func TestSetTokens(t *testing.T) {
 	if _, err := bob.Read(make([]byte, 1)); !isTimeout(err) {
 		t.Errorf("the kept token's session ended: %v", err)
 	}
+}
+
+// sessionListener serves HTTP on the streams of a session.
+type sessionListener struct{ *mux.Session }
+
+func (l sessionListener) Accept() (net.Conn, error) {
+	st, err := l.Session.Accept(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+func (l sessionListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// serve runs h as the app behind a new tunnel.
+func (ts *testServer) serve(token, subdomain string, h http.HandlerFunc) {
+	conn := ts.mustConnect(token, subdomain)
+	conn.SetDeadline(time.Time{})
+	session := mux.NewClient(conn, mux.Config{})
+	ts.t.Cleanup(func() { session.Close() })
+	go http.Serve(sessionListener{session}, h)
+}
+
+func TestRequestLimits(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, Config{MaxVisitorRequests: 2, MaxTunnelRequests: 3,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}})
+	entered, release := make(chan struct{}, 10), make(chan struct{})
+	ts.serve(ts.alice, "demo", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			entered <- struct{}{}
+			<-release
+		}
+	})
+	get := func(path, visitor string) int {
+		req, _ := http.NewRequest("GET", "http://"+ts.public+path, nil)
+		req.Host = "demo." + domain
+		req.Header.Set("X-Forwarded-For", "8.8.8.8, "+visitor) // the first entry is the visitor's own claim
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	var wg sync.WaitGroup
+	slow := func(visitor string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := get("/slow", visitor); got != 200 {
+				t.Errorf("admitted request: status %d", got)
+			}
+		}()
+		<-entered
+	}
+	slow("192.0.2.1")
+	slow("192.0.2.1")
+	if got := get("/", "192.0.2.1"); got != 429 {
+		t.Errorf("third request of one visitor: status %d, want 429", got)
+	}
+	if got := get("/", "192.0.2.2"); got != 200 {
+		t.Errorf("another visitor: status %d, want 200", got)
+	}
+	slow("192.0.2.2")
+	if got := get("/", "192.0.2.3"); got != 503 {
+		t.Errorf("full tunnel: status %d, want 503", got)
+	}
+	close(release)
+	wg.Wait()
+	eventually(t, "the slots to be free", func() bool { return get("/", "192.0.2.1") == 200 })
+}
+
+func TestStalledUpload(t *testing.T) {
+	t.Parallel()
+	const timeout = 300 * time.Millisecond
+	ts := startServer(t, Config{BodyIdleTimeout: timeout, MaxVisitorRequests: 1})
+	ts.serve(ts.alice, "demo", func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/slow-response" {
+			time.Sleep(3 * timeout)
+		}
+	})
+	conn, err := net.Dial("tcp", ts.public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	r := bufio.NewReader(conn)
+	send := func(s string) {
+		if _, err := io.WriteString(conn, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := func() int {
+		resp, err := http.ReadResponse(r, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	// A slow but moving upload, a slow response and a reused connection all work.
+	head := " HTTP/1.1\r\nHost: demo." + domain + "\r\nContent-Length: 4\r\n\r\n"
+	send("POST /slow-response" + head)
+	for range 4 {
+		time.Sleep(timeout / 2)
+		send("x")
+	}
+	if got := status(); got != 200 {
+		t.Errorf("slow upload: status %d, want 200", got)
+	}
+	time.Sleep(2 * timeout)
+	send("POST /" + head + "xxxx")
+	if got := status(); got != 200 {
+		t.Errorf("reused connection: status %d, want 200", got)
+	}
+	// A stalled one ends and gives its slot back.
+	send("POST /" + head + "x")
+	if got := status(); got != 502 {
+		t.Errorf("stalled upload: status %d, want 502", got)
+	}
+	eventually(t, "the slot to be free", func() bool { return ts.status("demo") == 200 })
+}
+
+func TestVisitorAddr(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	for _, tt := range []struct{ peer, xff, want string }{
+		{"192.0.2.1:9", "1.1.1.1", "192.0.2.1"}, // untrusted peer: the header is ignored
+		{"10.0.0.1:9", "", "10.0.0.1"},
+		{"10.0.0.1:9", "8.8.8.8, 1.1.1.1", "1.1.1.1"},
+		{"10.0.0.1:9", "8.8.8.8, 1.1.1.1, 10.0.0.2", "1.1.1.1"},
+		{"10.0.0.1:9", "1.1.1.1, junk", "10.0.0.1"},
+		{"[2001:db8:1:2:3:4:5:6]:9", "", "2001:db8:1:2::"},
+		{"[::ffff:192.0.2.1]:9", "", "192.0.2.1"},
+	} {
+		r := &http.Request{RemoteAddr: tt.peer, Header: http.Header{"X-Forwarded-For": {tt.xff}}}
+		if got := limitKey(visitorAddr(r, trusted)); got.String() != tt.want {
+			t.Errorf("%s with %q: got %v, want %s", tt.peer, tt.xff, got, tt.want)
+		}
+	}
+}
+
+func TestHandshakeLimit(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, Config{MaxPeerHandshakes: 3, HandshakeTimeout: time.Second})
+	var silent []net.Conn
+	for range 10 {
+		c, err := net.Dial("tcp", ts.control)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		silent = append(silent, c)
+	}
+	open := 0
+	for _, c := range silent {
+		c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if _, err := c.Read(make([]byte, 1)); isTimeout(err) {
+			open++
+		}
+	}
+	if open != 3 {
+		t.Errorf("%d silent connections stayed open, want 3", open)
+	}
+	// Slots come back, and established sessions do not use any.
+	for _, name := range []string{"a", "b", "c", "d"} {
+		eventually(t, "a free handshake slot", func() bool {
+			c, err := tls.Dial("tcp", ts.control, &tls.Config{RootCAs: ts.certs.Pool()})
+			if err != nil {
+				return false
+			}
+			t.Cleanup(func() { c.Close() })
+			proto.WriteMessage(c, proto.TypeHello, proto.Hello{Token: ts.alice, Subdomain: name})
+			_, err = proto.ReadReply(c)
+			return err == nil
+		})
+	}
+}
+
+func TestHoldLimit(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, Config{MaxSessions: 2})
+	names := []string{"a", "b", "c", "d"}
+	for _, name := range names {
+		ts.mustConnect(ts.alice, name).Close()
+		eventually(t, "the hold of "+name, func() bool { return ts.status(name) == 503 })
+	}
+	for i, want := range []int{404, 404, 503, 503} { // the oldest holds are gone
+		if got := ts.status(names[i]); got != want {
+			t.Errorf("%s: status %d, want %d", names[i], got, want)
+		}
+	}
+	ts.mustConnect(ts.bob, "a")
 }
 
 func TestSilentClient(t *testing.T) {

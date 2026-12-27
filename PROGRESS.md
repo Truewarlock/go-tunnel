@@ -47,6 +47,10 @@ installed Go (1.21+) downloads the right one. The race detector needs a C compil
   frees its subdomains. Invalid files, including a tokens file without tokens, are ignored and logged.
 - `deploy/tunneld.service` therefore uses a static user instead of `DynamicUser` with
   `LoadCredential`, which gives the service a copy of the files made at startup.
+- Limits: requests per tunnel (900) and per visitor address (128), handshakes (2,048, and 32 per
+  address), held subdomains per token (5), and a 1-minute idle timeout for request bodies.
+- `--public` defaults to `127.0.0.1:8080` instead of the plan's `:8080`, because it is unencrypted.
+- Proxy errors are logged as fixed phrases, because the originals can quote the app's response.
 - GitHub Actions runs `make verify` and the client cross-builds on Linux.
 
 ## Deviations
@@ -63,7 +67,7 @@ installed Go (1.21+) downloads the right one. The race detector needs a C compil
 - A stream is limited to 256 KiB per round trip (fixed by the protocol).
 - When the local app answers an upload early and closes the connection, the visitor may get 502
   instead of that answer, because a copy error resets the whole stream, as the plan requires.
-- The number of simultaneous unauthenticated handshakes is not limited; each ends after 10 seconds.
+- The request limits do not stop an attack from many addresses.
 - `deploy/` was not tested on a real server: neither Caddy nor a systemd host was available.
 
 ## Open questions

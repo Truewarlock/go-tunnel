@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -84,7 +85,7 @@ func serve(args []string, stderr io.Writer) int {
 	var cfg server.Config
 	fs := flag.NewFlagSet("tunneld serve", flag.ContinueOnError)
 	fs.StringVar(&cfg.Domain, "domain", "", "tunnels are served at <subdomain>.`domain`")
-	public := fs.String("public", ":8080", "`address` for public HTTP requests")
+	public := fs.String("public", "127.0.0.1:8080", "`address` for public HTTP requests; unencrypted, so keep it behind a reverse proxy")
 	control := fs.String("control", ":7443", "`address` for tunnel clients (TLS 1.3)")
 	cert := fs.String("cert", "", "certificate chain `file` for the control listener (PEM)")
 	key := fs.String("key", "", "private key `file` for the control listener (PEM)")
@@ -102,6 +103,8 @@ func serve(args []string, stderr io.Writer) int {
 	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", 0, "time limit for a client's handshake (default 10s)")
 	fs.DurationVar(&cfg.HoldTime, "hold", 0, "how long a disconnected client's subdomain is held (default 1m)")
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", 0, "how long shutdown waits for active requests (default 30s)")
+	fs.DurationVar(&cfg.BodyIdleTimeout, "body-idle-timeout", 0, "drop an upload that stalls for this long (default 1m)")
+	fs.IntVar(&cfg.MaxVisitorRequests, "max-visitor-requests", 0, "simultaneous requests per visitor address and tunnel (default 128)")
 	fs.DurationVar(&cfg.Mux.PingInterval, "ping-interval", 0, "interval between keepalives (default 15s)")
 	fs.DurationVar(&cfg.Mux.IdleTimeout, "idle-timeout", 0, "drop a connection that is silent for this long (default 45s)")
 	reload := fs.Duration("reload-interval", 10*time.Second, "how often to check the certificate and tokens files for changes")
@@ -136,6 +139,9 @@ func serve(args []string, stderr io.Writer) int {
 			return fail(err)
 		}
 	}
+	// net/http writes some messages, which may quote responses, to the default
+	// logger. Everything that tunneld has to say goes to its own.
+	log.SetOutput(io.Discard)
 	cfg.Logger = slog.New(slog.NewTextHandler(stderr, nil))
 	s, err := server.New(cfg)
 	if err != nil {

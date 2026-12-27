@@ -76,13 +76,30 @@ func (r *registry) claim(who owner, subdomain string, t *tunnel) (old *tunnel, e
 	return old, nil
 }
 
-// release starts the hold, unless another tunnel has already replaced t.
+// release starts the hold of a subdomain, unless another tunnel has already replaced t.
 func (r *registry) release(t *tunnel) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e := r.entries[t.subdomain]; e != nil && e.tunnel == t {
-		e.tunnel = nil
-		e.holdUntil = time.Now().Add(r.hold)
+	e := r.entries[t.subdomain]
+	if e == nil || e.tunnel != t {
+		return
+	}
+	e.tunnel = nil
+	e.holdUntil = time.Now().Add(r.hold)
+
+	// A token may hold as many subdomains as it may have sessions. Otherwise,
+	// it could block any number of them by reconnecting under new names.
+	held, oldest := 0, ""
+	for name, h := range r.entries {
+		if h.tunnel == nil && h.owner == e.owner {
+			held++
+			if oldest == "" || h.holdUntil.Before(r.entries[oldest].holdUntil) {
+				oldest = name
+			}
+		}
+	}
+	if held > r.maxSessions {
+		delete(r.entries, oldest)
 	}
 }
 

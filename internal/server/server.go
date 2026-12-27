@@ -33,14 +33,23 @@ type Config struct {
 	HoldTime          time.Duration // default 60s
 	ShutdownTimeout   time.Duration // default 30s
 	ReadHeaderTimeout time.Duration // default 10s
-	MaxSessions       int           // per token, default 5
-	Mux               mux.Config
+	BodyIdleTimeout   time.Duration // for request bodies, default 60s
+
+	// Below MaxStreams of the client's mux, which also counts idle streams.
+	MaxTunnelRequests  int // simultaneous, per tunnel, default 900
+	MaxVisitorRequests int // simultaneous, per visitor address and tunnel, default 128
+	MaxHandshakes      int // simultaneous, default 2048
+	MaxPeerHandshakes  int // simultaneous, per address, default 32
+	MaxSessions        int // per token, default 5; as many more subdomains may be held
+
+	Mux mux.Config
 }
 
 // Server is a tunnel server.
 type Server struct {
 	cfg      Config
 	registry *registry
+	pending  *limiter // handshakes
 	log      *slog.Logger
 	cert     atomic.Pointer[tls.Certificate]
 	tokens   atomic.Pointer[[]Token]
@@ -60,20 +69,33 @@ func New(cfg Config) (*Server, error) {
 		{&cfg.HoldTime, 60 * time.Second},
 		{&cfg.ShutdownTimeout, 30 * time.Second},
 		{&cfg.ReadHeaderTimeout, 10 * time.Second},
+		{&cfg.BodyIdleTimeout, 60 * time.Second},
 	} {
 		if *d.v <= 0 {
 			*d.v = d.def
 		}
 	}
-	if cfg.MaxSessions <= 0 {
-		cfg.MaxSessions = 5
+	for _, n := range []struct {
+		v   *int
+		def int
+	}{
+		{&cfg.MaxTunnelRequests, 900},
+		{&cfg.MaxVisitorRequests, 128},
+		{&cfg.MaxHandshakes, 2048},
+		{&cfg.MaxPeerHandshakes, 32},
+		{&cfg.MaxSessions, 5},
+	} {
+		if *n.v <= 0 {
+			*n.v = n.def
+		}
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	s := &Server{
-		cfg: cfg,
-		log: cfg.Logger,
+		cfg:     cfg,
+		log:     cfg.Logger,
+		pending: newLimiter(cfg.MaxHandshakes, cfg.MaxPeerHandshakes),
 		registry: &registry{
 			hold:        cfg.HoldTime,
 			maxSessions: cfg.MaxSessions,
@@ -169,16 +191,25 @@ func (s *Server) acceptClients(ctx context.Context, ln net.Listener, clients *sy
 			}
 			continue
 		}
+		// Drop excess connections without logging, which would cost more than
+		// the connection did. Real clients try again.
+		peer := limitKey(peerAddr(conn.RemoteAddr().String()))
+		if s.pending.acquire(peer) != admitted {
+			conn.Close()
+			continue
+		}
 		clients.Add(1)
 		go func() {
 			defer clients.Done()
-			s.handleClient(ctx, conn)
+			handshakeDone := sync.OnceFunc(func() { s.pending.release(peer) })
+			defer handshakeDone()
+			s.handleClient(ctx, conn, handshakeDone)
 		}()
 	}
 }
 
 // handleClient runs one control connection from handshake to disconnect.
-func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
+func (s *Server) handleClient(ctx context.Context, raw net.Conn, handshakeDone func()) {
 	defer raw.Close()
 	log := s.log.With("remote", raw.RemoteAddr().String())
 	stopAbort := context.AfterFunc(ctx, func() { raw.Close() }) // only during the handshake
@@ -210,7 +241,7 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 		reject(conn, &proto.Error{Code: proto.CodeBadRequest, Message: "invalid host header"})
 		return
 	}
-	t := newTunnel(hello.HostHeader, s.cfg.TrustedProxies, s.log, slog.NewLogLogger(s.log.Handler(), slog.LevelWarn))
+	t := newTunnel(hello.HostHeader, &s.cfg)
 	old, perr := s.registry.claim(token.Hash, strings.ToLower(hello.Subdomain), t)
 	if perr != nil {
 		log.Warn("client rejected", "code", perr.Code)
@@ -220,14 +251,14 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	defer t.transport.CloseIdleConnections()
 	defer s.registry.release(t)
 	defer t.close()
+	if old != nil { // first of all, because the registry no longer knows it
+		log.Info("replacing the previous session", "subdomain", t.subdomain)
+		old.close()
+	}
 	if _, ok := authenticate(*s.tokens.Load(), hello.Token); !ok { // removed since the check above
 		log.Warn("client rejected", "code", proto.CodeUnauthorized)
 		reject(conn, &proto.Error{Code: proto.CodeUnauthorized, Message: "invalid token"})
 		return
-	}
-	if old != nil {
-		log.Info("replacing the previous session", "subdomain", t.subdomain)
-		old.close()
 	}
 
 	welcome := proto.Welcome{URL: "https://" + t.subdomain + "." + s.cfg.Domain, Subdomain: t.subdomain}
@@ -238,6 +269,7 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	if !stopAbort() {
 		return
 	}
+	handshakeDone()
 	raw.SetDeadline(time.Time{})
 	session := mux.NewServer(conn, s.cfg.Mux)
 	defer session.Close()
