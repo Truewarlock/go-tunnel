@@ -5,7 +5,7 @@
 | 1. Frame codec | done | `make verify` passed; 60 s fuzz passed (16.0 M executions, no failures) |
 | 2. Multiplexer | done | `make verify` passed; `-race -count=20` passed, run as two parallel shards that together cover every test (`-run`/`-skip ^TestConcurrentStreams$`: 85 s and 47 s) |
 | 3. End-to-end HTTP | done | `make verify` passed; `-race -count=3 ./test/e2e` passed (25 s) |
-| 4. Security | not started | |
+| 4. Security | done | `make verify` passed (18 s, all packages) |
 | 5. Reliability | not started | |
 | 6. Delivery | not started | |
 
